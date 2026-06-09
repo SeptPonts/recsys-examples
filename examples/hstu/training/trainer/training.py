@@ -12,9 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import csv
+import hashlib
+import json
 import os
+import time
 from itertools import chain, count, cycle, islice
-from typing import Iterator, Optional, Union
+from pathlib import Path
+from typing import Any, Iterator, Optional, Union
 
 import commons.checkpoint as checkpoint
 import torch  # pylint: disable-unused-import
@@ -139,6 +144,197 @@ def _warm_up_data_parallel_collective() -> None:
     torch.cuda.synchronize()
 
 
+def _env_bool(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _pipeline_progress_step(pipeline, iterator):
+    return pipeline.progress(iterator)
+
+
+def _maybe_wrap_cntrainkit_step(fn):
+    if not _env_bool("HSTU_CNTRAINKIT_PROFILE"):
+        return fn
+
+    try:
+        from cntrainkit.analysis import (
+            cntrainkit_profile_init,
+            parse_megatron_parallel_groups,
+        )
+        from cntrainkit.analysis.profiler import ProfileConfig
+    except Exception as exc:
+        raise RuntimeError(
+            "HSTU_CNTRAINKIT_PROFILE=1 but cntrainkit import failed"
+        ) from exc
+
+    try:
+        parse_megatron_parallel_groups(parallel_state)
+        print_rank_0("[cntrainkit] registered Megatron parallel groups")
+    except Exception as exc:
+        print_rank_0(f"[cntrainkit] WARNING: failed to register parallel groups: {exc}")
+
+    layer_name = os.environ.get("HSTU_CNTRAINKIT_LAYER_NAME") or None
+    config = ProfileConfig(
+        profile_path=os.environ.get("HSTU_CNTRAINKIT_PROFILE_PATH", "./profiler_logs"),
+        rename_sub_dir=_env_bool("HSTU_CNTRAINKIT_RENAME_SUB_DIR"),
+        profile_memory=_env_bool("HSTU_CNTRAINKIT_PROFILE_MEMORY"),
+        skip_online_analyse=_env_bool("HSTU_CNTRAINKIT_SKIP_ONLINE_ANALYSE"),
+        layer_name=layer_name,
+        with_detail=bool(layer_name) and _env_bool("HSTU_CNTRAINKIT_WITH_DETAIL"),
+        with_statistics=bool(layer_name)
+        and _env_bool("HSTU_CNTRAINKIT_WITH_STATISTICS"),
+        enable_real_comm_time=_env_bool("CNTRAINKIT_ENABLE_REAL_COMM_TIME"),
+    )
+    print_rank_0(
+        "[cntrainkit] enabled profile-analysis "
+        f"profile_path={config.profile_path} layer_name={config.layer_name}"
+    )
+    return cntrainkit_profile_init(
+        profile_path=config.profile_path,
+        rename_sub_dir=config.rename_sub_dir,
+        config=config,
+    )(fn)
+
+
+class _RerunEvidenceLogger:
+    def __init__(
+        self,
+        trainer_args: TrainerArgs,
+        train_loader: torch.utils.data.DataLoader,
+    ):
+        self._run_dir = os.environ.get("HSTU_RERUN_LOG_DIR")
+        self._rank = dist.get_rank() if dist.is_initialized() else 0
+        self._log_interval = trainer_args.log_interval
+        self._dataset_len = len(train_loader)
+        self._pending_rows = []
+        if self._run_dir:
+            data_dir = Path(self._run_dir) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            self._step_shape_path = data_dir / f"step_shape_rank{self._rank}.csv"
+        else:
+            self._step_shape_path = None
+
+    def start_step(self) -> Optional[dict[str, Any]]:
+        if self._step_shape_path is None:
+            return None
+        start_event = torch.cuda.Event(enable_timing=True)
+        end_event = torch.cuda.Event(enable_timing=True)
+        start_event.record()
+        return {
+            "host_start": time.perf_counter(),
+            "host_end": None,
+            "cuda_start_event": start_event,
+            "cuda_end_event": end_event,
+        }
+
+    @staticmethod
+    def finish_step(timing: Optional[dict[str, Any]]) -> None:
+        if timing is None:
+            return
+        timing["cuda_end_event"].record()
+        timing["host_end"] = time.perf_counter()
+
+    def record_step(
+        self,
+        train_iter: int,
+        ddp_seqlen: torch.Tensor,
+        ddp_num_contextual: torch.Tensor,
+        ddp_num_candidate: torch.Tensor,
+        timing: Optional[dict[str, Any]],
+    ) -> None:
+        if self._step_shape_path is None:
+            return
+        host_elapsed_ms = ""
+        if timing is not None and timing["host_end"] is not None:
+            host_elapsed_ms = (timing["host_end"] - timing["host_start"]) * 1000
+        log_window_end_iter = (
+            ((train_iter // self._log_interval) + 1) * self._log_interval - 1
+            if self._log_interval
+            else train_iter
+        )
+        self._pending_rows.append(
+            {
+                "train_iter": train_iter,
+                "rank": self._rank,
+                "dataset_batch_index": train_iter % self._dataset_len,
+                "log_window_end_iter": log_window_end_iter,
+                "ddp_seqlen": ddp_seqlen.detach().view(-1),
+                "ddp_num_contextual": ddp_num_contextual.detach().view(-1),
+                "ddp_num_candidate": ddp_num_candidate.detach().view(-1),
+                "host_elapsed_ms": host_elapsed_ms,
+                "cuda_start_event": timing["cuda_start_event"] if timing else None,
+                "cuda_end_event": timing["cuda_end_event"] if timing else None,
+            }
+        )
+
+    @staticmethod
+    def _tensor_to_json(tensor: torch.Tensor) -> str:
+        values = [int(x) for x in tensor.cpu().tolist()]
+        return json.dumps(values, separators=(",", ":"))
+
+    def flush(self) -> None:
+        if self._step_shape_path is None or not self._pending_rows:
+            return
+        write_header = not self._step_shape_path.exists()
+        fieldnames = [
+            "train_iter",
+            "rank",
+            "dataset_batch_index",
+            "log_window_end_iter",
+            "host_elapsed_ms",
+            "accelerator_elapsed_ms",
+            "ddp_seqlen",
+            "ddp_num_contextual",
+            "ddp_num_candidate",
+            "shape_checksum",
+        ]
+        torch.cuda.synchronize()
+        with self._step_shape_path.open("a", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            if write_header:
+                writer.writeheader()
+            for pending in self._pending_rows:
+                cuda_elapsed_ms = ""
+                if (
+                    pending["cuda_start_event"] is not None
+                    and pending["cuda_end_event"] is not None
+                ):
+                    cuda_elapsed_ms = pending["cuda_start_event"].elapsed_time(
+                        pending["cuda_end_event"]
+                    )
+                row = {
+                    "train_iter": pending["train_iter"],
+                    "rank": pending["rank"],
+                    "dataset_batch_index": pending["dataset_batch_index"],
+                    "log_window_end_iter": pending["log_window_end_iter"],
+                    "host_elapsed_ms": (
+                        f"{pending['host_elapsed_ms']:.6f}"
+                        if pending["host_elapsed_ms"] != ""
+                        else ""
+                    ),
+                    "accelerator_elapsed_ms": (
+                        f"{cuda_elapsed_ms:.6f}" if cuda_elapsed_ms != "" else ""
+                    ),
+                    "ddp_seqlen": self._tensor_to_json(pending["ddp_seqlen"]),
+                    "ddp_num_contextual": self._tensor_to_json(
+                        pending["ddp_num_contextual"]
+                    ),
+                    "ddp_num_candidate": self._tensor_to_json(
+                        pending["ddp_num_candidate"]
+                    ),
+                }
+                row["shape_checksum"] = hashlib.sha256(
+                    json.dumps(row, sort_keys=True).encode("utf-8")
+                ).hexdigest()
+                writer.writerow(row)
+        self._pending_rows = []
+
+
 def train_with_pipeline(
     pipeline: Union[
         JaggedMegatronPrefetchTrainPipelineSparseDist,
@@ -153,6 +349,8 @@ def train_with_pipeline(
 ):
     gpu_timer = GPUTimer()
     max_train_iters = trainer_args.max_train_iters or len(train_loader)
+    rerun_logger = _RerunEvidenceLogger(trainer_args, train_loader)
+    progress_step = _maybe_wrap_cntrainkit_step(_pipeline_progress_step)
     gpu_timer.start()
     last_td = 0
     # used to compute achieved flops/s
@@ -190,6 +388,7 @@ def train_with_pipeline(
                     trainer_args.ckpt_save_dir, f"iter{train_iter}"
                 )
                 save_ckpts(save_path, pipeline._model, dense_optimizer)
+            step_timing = rerun_logger.start_step()
             try:
                 torch.cuda.nvtx.range_push(f"step {train_iter}")
                 (
@@ -201,10 +400,18 @@ def train_with_pipeline(
                         labels,
                         (ddp_seqlen, ddp_num_contextual, ddp_num_candidate),
                     ),
-                ) = pipeline.progress(batched_iterator)
+                ) = progress_step(pipeline, batched_iterator)
+                rerun_logger.finish_step(step_timing)
                 ddp_seqlens.append(ddp_seqlen.view(-1))
                 ddp_num_contextuals.append(ddp_num_contextual.view(-1))
                 ddp_num_candidates.append(ddp_num_candidate.view(-1))
+                rerun_logger.record_step(
+                    train_iter=train_iter,
+                    ddp_seqlen=ddp_seqlen,
+                    ddp_num_contextual=ddp_num_contextual,
+                    ddp_num_candidate=ddp_num_candidate,
+                    timing=step_timing,
+                )
                 tokens_logged += global_tokens_step
                 loss_logged += local_loss_sum
                 torch.cuda.nvtx.range_pop()
@@ -262,6 +469,7 @@ def train_with_pipeline(
                 print_rank_0(
                     f"[train] [iter {train_iter}, tokens {global_tokens}, elapsed_time {cur_td:.2f} ms, achieved FLOPS {flops / cur_td / 1e9:.2f} TFLOPS, MFU {mfu:.2f}%]: loss {avg_loss:.6f}"
                 )
+                rerun_logger.flush()
                 tokens_logged.zero_()
                 loss_logged.zero_()
                 ddp_seqlens = []
@@ -286,3 +494,4 @@ def train_with_pipeline(
                 eval_loader=eval_loader,
             )
             pipeline._model.train()
+    rerun_logger.flush()

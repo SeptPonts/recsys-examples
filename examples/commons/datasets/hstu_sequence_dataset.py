@@ -26,9 +26,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import csv
+import hashlib
 import json
 import math
+import os
 from collections import defaultdict
+from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
@@ -102,6 +106,7 @@ class HSTUSequenceDataset(IterableDataset[HSTUBatch]):
     ) -> None:
         super().__init__()
         self._device = torch.cpu.current_device()
+        self._split = "train" if is_train_dataset else "eval"
 
         if load_candidate_action:
             assert (
@@ -160,6 +165,66 @@ class HSTUSequenceDataset(IterableDataset[HSTUBatch]):
         self._sample_ids = np.arange(self._num_samples)
         self._shuffle_batch()
 
+    def _write_batch_plan_row(
+        self,
+        batch_index: int,
+        local_batch_start: int,
+        local_batch_end: int,
+        sample_ids: np.ndarray,
+        item_features_seqlen: List[int],
+        action_features_seqlen: List[int],
+        num_candidates: List[int],
+        contextual_features_seqlen: Dict[str, List[int]],
+    ) -> None:
+        run_dir = os.environ.get("HSTU_RERUN_LOG_DIR")
+        if not run_dir:
+            return
+
+        data_dir = Path(run_dir) / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        path = data_dir / f"batch_plan_{self._split}_rank{self._rank}.csv"
+        sample_id_list = [int(x) for x in sample_ids.tolist()]
+        checksum_payload = {
+            "sample_ids": sample_id_list,
+            "item_seqlen": item_features_seqlen,
+            "action_seqlen": action_features_seqlen,
+            "num_candidates": num_candidates,
+            "contextual_seqlen": {
+                name: contextual_features_seqlen[name]
+                for name in self._contextual_feature_names
+            },
+        }
+        batch_checksum = hashlib.sha256(
+            json.dumps(checksum_payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        row = {
+            "split": self._split,
+            "dataset_batch_index": batch_index,
+            "rank": self._rank,
+            "world_size": self._world_size,
+            "local_batch_start": local_batch_start,
+            "local_batch_end": local_batch_end,
+            "sample_ids": json.dumps(sample_id_list, separators=(",", ":")),
+            "batch_checksum": batch_checksum,
+            "item_seqlen": json.dumps(item_features_seqlen, separators=(",", ":")),
+            "action_seqlen": json.dumps(action_features_seqlen, separators=(",", ":")),
+            "num_candidates": json.dumps(num_candidates, separators=(",", ":")),
+            "contextual_seqlen": json.dumps(
+                {
+                    name: contextual_features_seqlen[name]
+                    for name in self._contextual_feature_names
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        }
+        write_header = not path.exists()
+        with path.open("a", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(row.keys()))
+            if write_header:
+                writer.writeheader()
+            writer.writerow(row)
+
     def _filter_short_sequences(
         self, item_feature_name: str, max_num_candidates: int
     ) -> None:
@@ -215,6 +280,7 @@ class HSTUSequenceDataset(IterableDataset[HSTUBatch]):
 
             actual_batch_size = local_batch_end - local_batch_start
             contextual_features: Dict[str, List[int]] = defaultdict(list)
+            contextual_features_seqlen: Dict[str, List[int]] = defaultdict(list)
             item_features: List[int] = []
             item_features_seqlen: List[int] = []
             action_features: List[int] = []
@@ -230,6 +296,7 @@ class HSTUSequenceDataset(IterableDataset[HSTUBatch]):
                     contextual_features[contextual_feature_name].append(
                         data[contextual_feature_name]
                     )
+                    contextual_features_seqlen[contextual_feature_name].append(1)
                 raw_item_seq = load_seq(data[self._item_feature_name])
                 # ensure we have at least one history.
                 if self._max_num_candidates >= len(raw_item_seq):
@@ -370,6 +437,31 @@ class HSTUSequenceDataset(IterableDataset[HSTUBatch]):
                 else None,
                 labels=label_kjt,
                 actual_batch_size=actual_batch_size,
+            )
+            plan_contextual_features_seqlen = {
+                name: list(contextual_features_seqlen[name])
+                for name in self._contextual_feature_names
+            }
+            plan_item_features_seqlen = list(item_features_seqlen)
+            plan_action_features_seqlen = list(action_features_seqlen)
+            plan_num_candidates = list(num_candidates)
+            if actual_batch_size < self._batch_size:
+                padded_size = self._batch_size - actual_batch_size
+                for name in self._contextual_feature_names:
+                    plan_contextual_features_seqlen[name] += [0] * padded_size
+                plan_item_features_seqlen += [0] * padded_size
+                plan_action_features_seqlen += [0] * padded_size
+                if self._max_num_candidates > 0:
+                    plan_num_candidates += [0] * padded_size
+            self._write_batch_plan_row(
+                batch_index=i,
+                local_batch_start=local_batch_start,
+                local_batch_end=local_batch_end,
+                sample_ids=sample_ids,
+                item_features_seqlen=plan_item_features_seqlen,
+                action_features_seqlen=plan_action_features_seqlen,
+                num_candidates=plan_num_candidates,
+                contextual_features_seqlen=plan_contextual_features_seqlen,
             )
             batch = HSTUBatch(**batch_kwargs)
             yield batch
