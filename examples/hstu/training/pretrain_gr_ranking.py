@@ -19,6 +19,9 @@ import warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=SyntaxWarning)
 import argparse
+import hashlib
+import json
+from pathlib import Path
 from typing import List, Union
 
 import commons.utils.initialize as init
@@ -73,6 +76,64 @@ def create_ranking_config(
     )
 
 
+def _hash_json(payload) -> str:
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def _write_rerun_config_artifacts(
+    trainer_args: TrainerArgs,
+    dataset_args: Union[DatasetArgs, BenchmarkDatasetArgs],
+    network_args: NetworkArgs,
+    optimizer_args: OptimizerArgs,
+    tp_args: TensorModelParallelArgs,
+    task_config: RankingConfig,
+) -> None:
+    run_dir = os.environ.get("HSTU_RERUN_LOG_DIR")
+    if not run_dir or torch.distributed.get_rank() != 0:
+        return
+
+    config_dir = Path(run_dir) / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    resolved_config = gin.operative_config_str()
+    (config_dir / "resolved_config.txt").write_text(
+        resolved_config + "\n", encoding="utf-8"
+    )
+    model_arch = {
+        "num_layers": network_args.num_layers,
+        "hidden_size": network_args.hidden_size,
+        "num_attention_heads": network_args.num_attention_heads,
+        "kv_channels": network_args.kv_channels,
+        "kernel_backend": network_args.kernel_backend,
+        "dtype_str": network_args.dtype_str,
+        "prediction_head_arch": task_config.prediction_head_arch,
+        "num_tasks": task_config.num_tasks,
+        "tensor_model_parallel_size": tp_args.tensor_model_parallel_size,
+    }
+    run_contract = {
+        "trainer": trainer_args.__dict__,
+        "dataset": dataset_args.__dict__,
+        "network": network_args.__dict__,
+        "optimizer": optimizer_args.__dict__,
+        "tensor_model_parallel": tp_args.__dict__,
+        "model_arch": model_arch,
+    }
+    hashes = {
+        "model_arch_hash": _hash_json(model_arch),
+        "config_hash": hashlib.sha256(
+            resolved_config.encode("utf-8")
+        ).hexdigest(),
+    }
+    (config_dir / "resolved_contract.json").write_text(
+        json.dumps(run_contract, indent=2, sort_keys=True, default=str) + "\n",
+        encoding="utf-8",
+    )
+    (config_dir / "hashes.json").write_text(
+        json.dumps(hashes, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="HSTU Example Arguments", allow_abbrev=False
@@ -99,6 +160,14 @@ def main():
     )
     hstu_config = create_hstu_config(network_args, tp_args)
     task_config = create_ranking_config(dataset_args, network_args, embedding_args)
+    _write_rerun_config_artifacts(
+        trainer_args,
+        dataset_args,
+        network_args,
+        optimizer_args,
+        tp_args,
+        task_config,
+    )
     # We need to create the dataloader before model initialization in case the dataset is random.
     # In our scenario, the dataset across tp rank should be different. We need to fork the state
     with tensor_parallel.get_cuda_rng_tracker().fork():
